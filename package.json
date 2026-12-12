@@ -13,8 +13,6 @@
     "test:recraft": "tsx scripts/test-recraft.ts",
     "test:replicate": "tsx scripts/test-replicate.ts",
     "test:blob": "tsx scripts/test-blob.ts",
-    "test:canva": "tsx scripts/test-canva.ts",
-    "test:etsy": "tsx scripts/test-etsy.ts",
     "test:printify": "tsx scripts/test-printify.ts",
     "seed:niches": "tsx scripts/seed-niches.ts"
   },

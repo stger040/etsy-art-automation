@@ -166,45 +166,22 @@ export default function ReviewCard({
           {run.niche_name} — {new Date(run.created_at).toLocaleString()}
         </div>
 
-        {run.digital_failed && (
-          <ChannelSection
-            channelLabel="Digital download listing"
-            title={run.etsy_title}
-            tags={run.etsy_tags}
-            description={run.etsy_description}
-            footer={
-              <div style={{ color: "#8b949e", fontSize: 12 }}>
-                Create as a new digital download listing in Etsy's own listing editor (Shop Manager → Listings →
-                Add a listing), upload the downloaded image as the digital file, and remember to check Etsy's
-                "made with AI" disclosure box.
-              </div>
-            }
-          />
-        )}
-
-        {run.physical_failed && (
-          <ChannelSection
-            channelLabel="Physical (Printify) listing"
-            title={run.physical_etsy_title}
-            tags={run.physical_etsy_tags}
-            description={run.physical_etsy_description}
-            footer={
-              <div style={{ color: "#8b949e", fontSize: 12 }}>
-                Suggested product: blueprint {suggestedBlueprintId}, print provider {suggestedProviderId} (same
-                one the automation uses) —{" "}
-                <a
-                  href="https://printify.com/app/catalog"
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{ color: "#7db7ff" }}
-                >
-                  open Printify's catalog
-                </a>{" "}
-                to create it manually with the downloaded image.
-              </div>
-            }
-          />
-        )}
+        <ChannelSection
+          channelLabel="Printify listing"
+          title={run.etsy_title}
+          tags={run.etsy_tags}
+          description={run.etsy_description}
+          footer={
+            <div style={{ color: "#8b949e", fontSize: 12 }}>
+              Suggested product: blueprint {suggestedBlueprintId}, print provider {suggestedProviderId} (same
+              one the automation uses) —{" "}
+              <a href="https://printify.com/app/catalog" target="_blank" rel="noreferrer" style={{ color: "#7db7ff" }}>
+                open Printify's catalog
+              </a>{" "}
+              to create it manually with the downloaded image.
+            </div>
+          }
+        />
 
         {error && <div style={{ color: "#f85149", fontSize: 13, marginBottom: 8 }}>{error}</div>}
 

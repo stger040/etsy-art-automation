@@ -109,21 +109,20 @@ function sanitizeListingCopy(copy: ListingCopy): ListingCopy {
 }
 
 /**
- * Generates one art theme + two Etsy listing-copy variants for the given
- * niche: one for the digital-download listing, one for the physical
- * Printify-fulfilled listing. These have to read differently — a digital
- * listing promises an instant printable file with no shipment, a physical
- * one promises a shipped, ready-to-hang printed product — so reusing one
- * description across both would just be wrong on whichever one it's not
- * written for. Uses a forced tool call so the response is guaranteed
- * well-formed JSON rather than parsing free text.
- */
-/**
- * The model has occasionally (repeatedly, in practice) dropped a required
- * field from its structured tool-call response despite the schema marking it
- * required. generateListing retries this once on that specific failure
- * before giving up, since a second attempt usually succeeds and it's far
- * cheaper than losing an entire pipeline run over one bad response.
+ * Generates one art theme + its physical (Printify-fulfilled) Etsy listing
+ * copy for the given niche. Uses a forced tool call so the response is
+ * guaranteed well-formed JSON rather than parsing free text.
+ *
+ * This used to also generate a second, separate listing-copy variant for a
+ * digital-download listing (same fields, nested under a sibling "digital"
+ * key). That digital channel was dropped, but the duplicate nested object
+ * also turned out to be the likely cause of a long-running reliability bug:
+ * with two sibling objects sharing the exact same field names, the model
+ * would regularly emit `etsy_tags` for one of them while leaving its
+ * `etsy_title`/`etsy_description` out entirely — almost always the same two
+ * fields, never `etsy_tags`, which pointed at object-level confusion rather
+ * than plain output truncation. Flattening to one listing-copy object
+ * removes that ambiguity outright instead of just retrying around it.
  */
 export async function generateListing(niche: Niche, orientation: Orientation = "vertical"): Promise<GeneratedListing> {
   try {
@@ -148,17 +147,16 @@ async function attemptGenerateListing(niche: Niche, orientation: Orientation): P
 
   const response = await anthropicMessages({
     model: model(),
-    max_tokens: 2500,
+    max_tokens: 2000,
     system:
-      "You are an Etsy print-on-demand and digital download listing copywriter and art director. " +
-      "You generate a single new, sellable wall-art concept per request, along with SEO-optimized " +
-      "Etsy listing copy for TWO separate listings of the same artwork: a digital download listing " +
-      "and a physical printed (canvas/poster) listing. Never reuse or closely paraphrase a well-known " +
+      "You are an Etsy print-on-demand listing copywriter and art director. You generate a single new, " +
+      "sellable wall-art concept per request, along with SEO-optimized Etsy listing copy for a physical " +
+      "printed (canvas/poster) listing of that artwork. Never reuse or closely paraphrase a well-known " +
       "copyrighted character, logo, or brand — all concepts must be original.",
     tools: [
       {
         name: "emit_listing",
-        description: "Emit one generated art theme, its image prompt, and separate digital/physical listing copy.",
+        description: "Emit one generated art theme, its image prompt, and its Etsy listing copy.",
         input_schema: {
           type: "object",
           properties: {
@@ -167,26 +165,9 @@ async function attemptGenerateListing(niche: Niche, orientation: Orientation): P
               type: "string",
               description: `Detailed text-to-image generation prompt describing composition, subject, style, palette, and mood. Must match the orientation given in the request. At most ${MAX_IMAGE_PROMPT_LENGTH} characters — the image API this feeds into rejects longer prompts.`,
             },
-            digital: {
-              ...listingCopySchema,
-              description:
-                "Listing copy for the DIGITAL DOWNLOAD version: an instant-download printable file, no physical " +
-                "item ships. Title/tags should include digital-download search terms (e.g. 'printable', 'digital " +
-                "download', 'instant download'). Description must clearly state it's a digital file only, list " +
-                "included print sizes/ratios, and give print-at-home or local-print-shop guidance.",
-            },
-            physical: {
-              ...listingCopySchema,
-              description:
-                "Listing copy for the PHYSICAL PRINTED version: a canvas/poster print that ships to the buyer, " +
-                "produced via print-on-demand. Title/tags should include physical-product search terms (e.g. " +
-                "'canvas wall art', 'ready to hang', 'framed print') and must NOT use digital-download language " +
-                "like 'printable' or 'instant download'. Description must clearly state it's a physical item that " +
-                "ships, mention it arrives ready to hang, and give a general production/shipping timeframe note " +
-                "rather than exact dates.",
-            },
+            ...listingCopySchema.properties,
           },
-          required: ["theme", "image_prompt", "digital", "physical"],
+          required: ["theme", "image_prompt", ...listingCopySchema.required],
         },
       },
     ],
@@ -199,11 +180,15 @@ async function attemptGenerateListing(niche: Niche, orientation: Orientation): P
           `Niche description: ${niche.description}\n` +
           `Visual style guidance: ${niche.prompt_style}\n` +
           `Orientation: ${orientationGuidance}\n\n` +
+          `This listing is for a PHYSICAL PRINTED canvas/poster that ships to the buyer, produced via ` +
+          `print-on-demand. Title/tags should include physical-product search terms (e.g. 'canvas wall art', ` +
+          `'ready to hang', 'framed print') and must NOT use digital-download language like 'printable' or ` +
+          `'instant download'. The description must clearly state it's a physical item that ships, mention it ` +
+          `arrives ready to hang, and give a general production/shipping timeframe note rather than exact dates.\n\n` +
           `Requirements:\n` +
-          `- etsy_title (both variants): <= ${MAX_TITLE_LENGTH} characters, keyword-rich, no clickbait.\n` +
-          `- etsy_tags (both variants): exactly ${TAG_COUNT} tags, each <= ${MAX_TAG_LENGTH} characters, no duplicates.\n` +
+          `- etsy_title: <= ${MAX_TITLE_LENGTH} characters, keyword-rich, no clickbait.\n` +
+          `- etsy_tags: exactly ${TAG_COUNT} tags, each <= ${MAX_TAG_LENGTH} characters, no duplicates.\n` +
           `- image_prompt: <= ${MAX_IMAGE_PROMPT_LENGTH} characters, specific enough for a text-to-image model to produce a print-ready piece of art.\n` +
-          `- The digital and physical descriptions must NOT contradict each other's delivery method — see the field descriptions above.\n` +
           `- The concept must be original — do not reference any real copyrighted character, logo, or brand.`,
       },
     ],
@@ -222,10 +207,9 @@ async function attemptGenerateListing(niche: Niche, orientation: Orientation): P
   }
 
   listing.image_prompt = listing.image_prompt.slice(0, MAX_IMAGE_PROMPT_LENGTH);
-  listing.digital = sanitizeListingCopy(listing.digital);
-  listing.physical = sanitizeListingCopy(listing.physical);
+  const sanitized = sanitizeListingCopy(listing);
 
-  return listing;
+  return { ...listing, ...sanitized };
 }
 
 /**

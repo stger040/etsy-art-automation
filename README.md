@@ -1,14 +1,23 @@
 # Etsy Art Automation
 
-Automated pipeline: a daily Vercel Cron job generates new wall-art designs and
-listing copy with Claude, renders the art with Recraft, upscales it with
-Replicate's Real-ESRGAN, runs an AI compliance check, then publishes a digital
-download listing to Etsy (via Canva mockups) and physical poster/canvas
-products (via Printify's native Etsy integration).
+Automated pipeline: a daily Vercel Cron job generates a new wall-art design
+and Etsy listing copy with Claude, renders the art with Recraft, upscales it
+with Replicate's Real-ESRGAN, runs an AI compliance check, then publishes a
+physical poster/canvas product to Etsy via Printify's native Etsy sales
+channel integration.
 
 This project deliberately does **not** touch Etsy shop creation, Etsy OAuth
 app registration, Printify↔Etsy store connection, or any customer messaging —
 those are manual one-time steps you do yourself.
+
+An earlier version of this pipeline also published a second, separate
+digital-download listing directly to Etsy (via Canva mockups + Etsy's Open
+API v3). That channel was dropped — the required Etsy credentials were never
+actually configured in production, so across months of daily runs it never
+once succeeded, and removing it also simplified Claude's listing-generation
+schema, which fixed a real reliability bug (see "Listing-copy reliability"
+below). If you want it back, the removed code is still in git history on the
+commit that deleted `lib/etsy.ts`/`lib/canva.ts`.
 
 ## Architecture
 
@@ -16,26 +25,16 @@ those are manual one-time steps you do yourself.
 Vercel Cron (daily) → /api/pipeline/run
   for each of LISTINGS_PER_DAY designs:
     0. Orientation     → randomly pick vertical or landscape (PIPELINE_LANDSCAPE_PROBABILITY)
-    a. Claude          → theme + image prompt (orientation-aware composition) + TWO listing copy variants
-                          (digital: instant download; physical: ships as a print)
+    a. Claude          → theme + image prompt (orientation-aware composition) + Etsy listing copy
     b. Recraft         → base image, sized for the picked orientation
     c. Replicate       → upscale to >=4500x6000 (portrait) or >=6000x4500 (landscape)
     d. Vercel Blob     → durable image URL
     e. Claude (vision) → compliance check (IP/logos/public figures) — fail closed
-    f. if approved:
-         digital:  Canva autofill/export mockup → Etsy draft listing (type=download), using the digital copy
-         physical: Printify product (poster + canvas) → publish via Printify's Etsy integration, using the physical copy
+    f. if approved:      Printify product (poster + canvas) → publish via Printify's Etsy integration
     g. every step's result/error is logged to Postgres (pipeline_runs, pipeline_step_errors)
 
 /api/pipeline/status → JSON run history, also feeds /dashboard
 ```
-
-Digital and physical get **separate** Etsy listing copy (title, tags, and
-description each), not the same text reused — they're fundamentally
-different listing types (an instant-download file vs. a shipped printed
-product) and need to say so accurately. Etsy itself doesn't support mixing
-"digital file" and "physical shipped item" as options within one listing, so
-"offering both" means two separate listings per design, one per channel.
 
 Every external call is wrapped so a single failure (e.g. Printify down) is
 logged and skipped rather than crashing the whole run — see `lib/logger.ts`'s
@@ -47,30 +46,29 @@ before the upscale — checking the small pre-upscale image is equally valid
 payload that trips Claude's request size limit. A rejected design also skips
 the upscale entirely this way.
 
+## Listing-copy reliability
+
+Claude's structured listing-copy response (`lib/claude.ts`) used to require
+*two* sibling objects with identical field names — one for the digital
+listing, one for the physical one. In production, this failed hard on
+roughly 70% of runs: the model would regularly emit `etsy_tags` for one of
+the two objects while leaving its `etsy_title`/`etsy_description` out
+entirely (always that exact pair, never `etsy_tags` alone), which pointed at
+object-level confusion between the two near-duplicate schemas rather than
+plain output truncation. The one-time automatic retry added as a first fix
+didn't meaningfully help, since both attempts tended to fail the same way on
+a bad run. Dropping the digital channel meant there was no longer a reason
+to generate two variants at all — flattening to one listing-copy object
+removed the ambiguity outright instead of retrying around it.
+
 ## Manual publish fallback
 
-If a design passes the compliance check but a channel (digital, physical, or
-both — tracked independently) fails to auto-publish, nothing is lost — the
-image and listing copy for both channels already exist. Visit
-**`/manual-queue`** to see exactly which channel(s) failed per design, with
-the full-res image, one-click copy buttons for that channel's title/tags/
-description, and (for physical) a link to Printify's catalog — so you can
-create the listing by hand in under a minute. Mark it done there once you
-have, and it drops off the list. This correctly distinguishes "a channel was
-disabled on purpose" (never shows up here) from "a channel was attempted and
-failed" (shows up here), even when the other channel succeeded fine.
-
-This requires a few columns on `pipeline_runs` added by schema changes — if
-you already ran `db/schema.sql` once, just re-run it (it's idempotent) or
-run these lines directly in Neon's SQL editor:
-
-```sql
-alter table pipeline_runs add column if not exists manual_review_status text not null default 'pending'
-  check (manual_review_status in ('pending', 'published', 'skipped'));
-alter table pipeline_runs add column if not exists physical_etsy_title text;
-alter table pipeline_runs add column if not exists physical_etsy_tags text[];
-alter table pipeline_runs add column if not exists physical_etsy_description text;
-```
+If a design passes the compliance check but fails to auto-publish to
+Printify, nothing is lost — the image and listing copy already exist. Visit
+**`/manual-queue`** to see failed designs, with the full-res image, one-click
+copy buttons for the title/tags/description, and a link to Printify's
+catalog — so you can create the listing by hand in under a minute. Mark it
+done there once you have, and it drops off the list.
 
 ## Orientation (portrait vs. landscape)
 
@@ -91,9 +89,6 @@ through the whole pipeline:
   width/height and only enables the matching vertical/horizontal size
   variants — no change needed there, it just now actually receives landscape
   images sometimes.
-- **Canva** (`lib/canva.ts`) autofills whichever of the four templates below
-  matches both the orientation and the mockup style (see next section) — a
-  portrait-framed mockup would badly crop/stretch a landscape image.
 
 Migration for existing databases (idempotent, safe to re-run):
 
@@ -101,15 +96,6 @@ Migration for existing databases (idempotent, safe to re-run):
 alter table pipeline_runs add column if not exists orientation text not null default 'vertical'
   check (orientation in ('vertical', 'horizontal'));
 ```
-
-## Mockup room style (light vs. dark "man cave")
-
-A dark "man cave" mockup room style was built alongside the default light
-one — `lib/mockupStyle.ts` and the `CANVA_MOCKUP_TEMPLATE_ID_DARK*` env vars
-still exist — but it's currently shelved: `lib/pipeline.ts` hardcodes
-`mockupStyle` to `"light"` rather than calling `pickMockupStyle()`, so every
-design uses the light templates regardless of `PIPELINE_DARK_MOCKUP_PROBABILITY`.
-Revert that one line to pick it back up if the dark room style is wanted again.
 
 ## Printify pricing
 
@@ -175,37 +161,6 @@ var — this project does not automate account/app creation:
 - **Anthropic (Claude)** — API key from console.anthropic.com.
 - **Recraft** — API key from your Recraft account.
 - **Replicate** — API token from replicate.com.
-- **Canva Connect** — create a Connect API integration at
-  canva.com/developers ("Your integrations"). Keep it as a **Draft**
-  integration — do not "Submit for review", that's only for integrations
-  published to all Canva users on the Marketplace. Steps:
-  1. **Scopes**: enable Write for `asset` and `design:content` only; leave
-     every other scope's Write off (Read can stay as-is).
-  2. **Authentication**: add redirect URL
-     `https://etsy-art-automation.vercel.app/api/canva/callback`.
-  3. Click **"Register for access"** under Data autofill APIs — the pipeline
-     calls this API directly, and Canva's approval can take a little time.
-  4. Leave "Return navigation" off (nothing to return from — this is
-     backend-only automation, no interactive Canva UI use).
-  5. Set `CANVA_CLIENT_ID` and `CANVA_CLIENT_SECRET` in Vercel from the
-     integration's Configuration page, and `CRON_SECRET` (see below), then
-     redeploy.
-  6. Visit `https://etsy-art-automation.vercel.app/api/canva/authorize?secret=$CRON_SECRET`
-     in a browser while logged into the Canva account you want the pipeline
-     to use, approve, and the callback page will hand you a refresh token —
-     copy it into `CANVA_REFRESH_TOKEN` in Vercel and redeploy. (This
-     handles the PKCE code exchange for you; see
-     `app/api/canva/authorize` and `app/api/canva/callback`.)
-  7. Have four brand templates ready for the mockup — every combination of
-     portrait/landscape and light/dark room style (`CANVA_MOCKUP_TEMPLATE_ID`,
-     `CANVA_MOCKUP_TEMPLATE_ID_HORIZONTAL`, `CANVA_MOCKUP_TEMPLATE_ID_DARK`,
-     `CANVA_MOCKUP_TEMPLATE_ID_DARK_HORIZONTAL`) — since designs are picked at
-     random on both axes. Confirm all four have an autofill image field
-     matching `CANVA_IMAGE_FIELD_NAME`.
-- **Etsy Open API v3** — register an app, complete OAuth once yourself to get
-  an access/refresh token pair. Refresh tokens rotate on every use; this app
-  persists the current pair in the `oauth_tokens` Postgres table after first
-  use, so you only need to seed the env vars once.
 - **Printify** — personal access token, and your shop must already have its
   native Etsy sales channel connected (done by you in the Printify dashboard).
 
@@ -218,13 +173,11 @@ npm run test:claude      # theme + listing generation (pass an image URL to also
 npm run test:recraft     # base image generation
 npm run test:replicate   # upscaling (pass a source image URL, or it uses a placeholder)
 npm run test:blob        # Vercel Blob upload
-npm run test:canva       # autofill + export a real mockup design
-npm run test:etsy        # creates a REAL draft listing (never activated) — pass --full to also test file/image upload
 npm run test:printify    # creates + PUBLISHES real Printify products — clean these up after testing
 ```
 
-The Etsy and Printify scripts have real side effects (draft listing / live
-product creation) — read the console warnings they print before running them.
+The Printify script has real side effects (live product creation) — read the
+console warnings it prints before running it.
 
 ### 5. Deploy
 
@@ -240,25 +193,6 @@ Then check `/dashboard` for the result.
 
 Note: `/api/pipeline/run` is a no-op until `PIPELINE_ENABLED=true` is set —
 see below.
-
-## Etsy AI-disclosure caveat
-
-Etsy's "made with AI" checkbox is a listing-editor-only UI toggle — there is
-no documented Open API v3 field to set it programmatically (see
-[etsy/open-api#1269](https://github.com/etsy/open-api/discussions/1269) and
-[#1340](https://github.com/etsy/open-api/discussions/1340), both still open).
-To stay compliant without silently lying about this:
-
-- Every digital listing description gets an explicit AI-disclosure sentence
-  appended automatically (satisfies the textual disclosure requirement).
-- Digital listings are created as **drafts only** — this pipeline never
-  activates them. Before you activate a draft, manually check the "made with
-  AI" box in the Etsy listing editor.
-- Every run also logs a `pipeline_step_errors` reminder row for this, so it's
-  visible in the dashboard error column every time.
-
-If Etsy later documents a real API field for this, swap it into
-`withAiDisclosure()` / `createDraftDigitalListing()` in `lib/etsy.ts`.
 
 ## Known unknowns worth double-checking live
 
@@ -285,10 +219,9 @@ you need to set in Vercel:
 | `DATABASE_URL` | Neon Postgres connection string |
 | `LISTINGS_PER_DAY` | How many designs to generate per cron run (default 1) |
 | `CRON_SECRET` | Shared secret required to call `/api/pipeline/run` |
-| `PIPELINE_ENABLED` | Must be `true` for the run route to do anything; keep `false` until Etsy/Printify are configured |
-| `PIPELINE_ENABLE_DIGITAL`, `PIPELINE_ENABLE_PHYSICAL` | Which listing branch(es) to publish per design (both default `true`) |
+| `PIPELINE_ENABLED` | Must be `true` for the run route to do anything; keep `false` until Printify is configured |
+| `PIPELINE_ENABLE_PHYSICAL` | Set to `false` to generate/review art without publishing anything (default `true`) |
 | `PIPELINE_LANDSCAPE_PROBABILITY` | Fraction (0-1) of designs picked landscape vs. portrait (default `0.5`) — see "Orientation" above |
-| `PIPELINE_DARK_MOCKUP_PROBABILITY` | Currently unused — dark mockup style is hardcoded off, see "Mockup room style" above |
 | `ANTHROPIC_API_KEY` | Claude API |
 | `CLAUDE_MODEL` | Defaults to `claude-sonnet-4-6` |
 | `RECRAFT_API_KEY` | Recraft image generation |
@@ -296,17 +229,6 @@ you need to set in Vercel:
 | `REPLICATE_API_TOKEN` | Replicate upscaling |
 | `REPLICATE_MODEL`, `REPLICATE_MODEL_VERSION` | Optional overrides |
 | `BLOB_READ_WRITE_TOKEN` | Vercel Blob |
-| `CANVA_CLIENT_ID`, `CANVA_CLIENT_SECRET`, `CANVA_REFRESH_TOKEN` | Canva Connect OAuth |
-| `CANVA_MOCKUP_TEMPLATE_ID` | Light, portrait brand template to autofill |
-| `CANVA_MOCKUP_TEMPLATE_ID_HORIZONTAL` | Light, landscape brand template to autofill |
-| `CANVA_MOCKUP_TEMPLATE_ID_DARK` | Dark "man cave", portrait brand template to autofill |
-| `CANVA_MOCKUP_TEMPLATE_ID_DARK_HORIZONTAL` | Dark "man cave", landscape brand template to autofill |
-| `CANVA_IMAGE_FIELD_NAME` | Template's autofill image field name (default `image`) |
-| `ETSY_API_KEY` | Etsy app keystring (OAuth client id) |
-| `ETSY_ACCESS_TOKEN`, `ETSY_REFRESH_TOKEN` | Seed OAuth tokens (self-refreshing after) |
-| `ETSY_SHOP_ID` | Your Etsy shop id |
-| `ETSY_TAXONOMY_ID` | Category id for digital listings |
-| `ETSY_DIGITAL_PRICE` | Digital listing price (default 8.00) |
 | `PRINTIFY_API_TOKEN` | Printify personal access token |
 | `PRINTIFY_SHOP_ID` | Printify shop id (connected to Etsy) |
 | `PRINTIFY_ENABLE_POSTER`, `PRINTIFY_ENABLE_CANVAS` | Which physical product type(s) to create (both default `true`) |
@@ -328,8 +250,8 @@ when picking them: no text-heavy styles (e.g. quote prints, a huge Etsy niche)
 because AI image models render legible text unreliably, and no styles that
 lean on real brands/franchises/public figures, since those would just get
 rejected by the compliance check anyway. All of them work as wall art and as
-apparel prints, so the same generated design can feed both the digital
-listing and every Printify product. Edit the `niches` table directly in
+apparel prints, so the same generated design can feed every Printify product
+type. Edit the `niches` table directly in
 Postgres to add, remove, or deactivate (`active=false`) niches — `npm run
 seed:niches` lists/upserts rows.
 

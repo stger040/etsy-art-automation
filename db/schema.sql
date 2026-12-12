@@ -48,12 +48,19 @@ create table if not exists pipeline_runs (
   -- Claude-generated content
   theme text,
   image_prompt text,
-  -- Digital-download listing copy.
+  -- Etsy listing copy for the physical (Printify canvas/poster) listing —
+  -- the only listing type this pipeline publishes.
   etsy_title text,
   etsy_tags text[],
   etsy_description text,
-  -- Physical (Printify canvas/poster) listing copy — different framing:
-  -- ships as a print, not a printable file.
+  -- physical_etsy_* columns below are legacy: back when the pipeline also
+  -- published a separate digital-download listing, etsy_title/etsy_tags/
+  -- etsy_description held that digital copy and physical_etsy_* held this
+  -- physical copy. The digital channel was dropped (it never actually
+  -- published — see git history), so new rows no longer populate
+  -- physical_etsy_*; etsy_title/etsy_tags/etsy_description are the only
+  -- fields the app writes to now. Left in place rather than dropped so old
+  -- rows' data isn't destroyed.
   physical_etsy_title text,
   physical_etsy_tags text[],
   physical_etsy_description text,
@@ -67,8 +74,9 @@ create table if not exists pipeline_runs (
   -- Picked randomly per design (lib/orientation.ts) for a mix of portrait
   -- and landscape canvas/poster listings.
   orientation text not null default 'vertical' check (orientation in ('vertical', 'horizontal')),
-  -- Picked randomly per design (lib/mockupStyle.ts) for a mix of light and
-  -- dark ("man cave") Canva mockup room styles.
+  -- Legacy: was the randomly-picked Canva mockup room style (light vs. dark
+  -- "man cave"). The Canva mockup step is gone entirely now; left in place,
+  -- always 'light' on new rows, so old rows' data isn't destroyed.
   mockup_style text not null default 'light' check (mockup_style in ('light', 'dark')),
 
   -- Compliance check
@@ -77,7 +85,11 @@ create table if not exists pipeline_runs (
   compliance_reason text,
 
   -- Publishing
-  listing_types text[] not null default '{}', -- subset of {digital, physical}
+  -- listing_types, etsy_listing_id, canva_design_id, canva_mockup_url are
+  -- legacy, from when there was also a digital-listing channel (Canva
+  -- mockup + a draft Etsy listing). That channel is gone; left in place,
+  -- unpopulated on new rows, so old rows' data isn't destroyed.
+  listing_types text[] not null default '{}',
   etsy_listing_id text,
   canva_design_id text,
   canva_mockup_url text,
@@ -94,7 +106,6 @@ create table if not exists pipeline_runs (
       'uploading',
       'compliance_check',
       'rejected',
-      'publishing_digital',
       'publishing_physical',
       'completed',
       'failed'
